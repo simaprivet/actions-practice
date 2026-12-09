@@ -117,6 +117,9 @@ jobs:
           printf 'SysPulse %s was installed and verified in a clean Ubuntu 22.04 container.\n' "$PACKAGE_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Store the Debian package
+        id: artifact
+        timeout-minutes: 3
+        continue-on-error: true
         if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
@@ -124,3 +127,7 @@ jobs:
           path: ${{ steps.package.outputs.path }}
           if-no-files-found: error
           retention-days: 7
+
+      - name: Report artifact storage failure
+        if: always() && steps.artifact.outcome == 'failure'
+        run: echo '::warning::GitHub could not store the optional package copy. Check the Nexus publish step to verify package availability.'
