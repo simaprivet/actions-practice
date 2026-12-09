@@ -1,0 +1,128 @@
+name: Build and publish SysPulse Debian package
+
+on:
+  push:
+    branches: [release]
+    paths:
+      - practice5/main.go
+      - .github/workflows/publish-deb.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: practice5-nexus-publish
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-publish-verify:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 20
+    env:
+      APT_DIST: stable
+      APT_COMPONENT: main
+      NEXUS_NETWORK: practice5-apt
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21.x'
+          cache: false
+
+      - name: Build static Linux binary
+        run: |
+          mkdir -p practice5/dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o practice5/dist/syspulse ./practice5/main.go
+          practice5/dist/syspulse --version
+
+      - name: Package as .deb
+        id: package
+        run: |
+          dist=practice5/dist
+          version="$(sed -nE 's/^const Version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' practice5/main.go)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$("$dist/syspulse" --version)" = "syspulse $version"
+          package_root="$(mktemp -d)"
+          trap 'rm -rf -- "$package_root"' EXIT
+          install -Dm755 "$dist/syspulse" "$package_root/usr/bin/syspulse"
+          mkdir "$package_root/DEBIAN"
+          cat > "$package_root/DEBIAN/control" <<CONTROL
+          Package: syspulse
+          Version: $version
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Practice 5 <devops@example.com>
+          Description: Lightweight CLI tool for a system health snapshot
+           Reads /proc and reports uptime, load average and memory information.
+          CONTROL
+          package="$dist/syspulse_${version}_amd64.deb"
+          dpkg-deb --build --root-owner-group "$package_root" "$package"
+          dpkg-deb --info "$package"
+          dpkg-deb --contents "$package"
+          printf 'path=%s\nversion=%s\n' "$package" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Nexus hosted APT
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+        run: |
+          : "${NEXUS_HOST:?Configure NEXUS_HOST}" "${NEXUS_USER:?Configure NEXUS_USER}" "${NEXUS_PASSWORD:?Configure NEXUS_PASSWORD}"
+          docker run --rm -i --network "$NEXUS_NETWORK" \
+            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD \
+            --entrypoint /bin/sh curlimages/curl:8.12.1 -ec '
+              curl --fail --silent --show-error --max-time 120 \
+                --user "$NEXUS_USER:$NEXUS_PASSWORD" \
+                --header "Content-Type: multipart/form-data" --data-binary @- \
+                "http://$NEXUS_HOST/repository/syspulse/" > /dev/null
+            ' < "$PACKAGE_PATH"
+          echo 'Package published to hosted APT repository syspulse.'
+
+      - name: Install from Nexus in a clean Ubuntu container
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          key="$HOME/.config/practice5/nexus-apt.gpg"
+          test -s "$key" || { echo 'Missing ~/.config/practice5/nexus-apt.gpg on the runner'; exit 1; }
+          docker run --rm -i --platform linux/amd64 --network "$NEXUS_NETWORK" \
+            --mount "type=bind,src=$key,dst=/usr/share/keyrings/practice5.gpg,readonly" \
+            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD -e APT_DIST -e APT_COMPONENT -e PACKAGE_VERSION \
+            ubuntu:22.04 bash -se <<'VERIFY'
+          set -o pipefail
+          printf 'deb [signed-by=/usr/share/keyrings/practice5.gpg] http://%s/repository/syspulse/ %s %s\n' \
+            "$NEXUS_HOST" "$APT_DIST" "$APT_COMPONENT" > /etc/apt/syspulse.list
+          install -m 600 /dev/null /etc/apt/auth.conf.d/syspulse.conf
+          printf 'machine http://%s/repository/syspulse/ login %s password %s\n' \
+            "$NEXUS_HOST" "$NEXUS_USER" "$NEXUS_PASSWORD" > /etc/apt/auth.conf.d/syspulse.conf
+          unset NEXUS_USER NEXUS_PASSWORD
+          source_args=(-o Dir::Etc::sourcelist=/etc/apt/syspulse.list -o Dir::Etc::sourceparts=-)
+          apt-get "${source_args[@]}" update
+          apt-get "${source_args[@]}" install --no-install-recommends -y "syspulse=$PACKAGE_VERSION"
+          dpkg-query -W syspulse
+          test "$(syspulse --version)" = "syspulse $PACKAGE_VERSION"
+          syspulse --version
+          syspulse
+          VERIFY
+          printf 'SysPulse %s was installed and verified in a clean Ubuntu 22.04 container.\n' "$PACKAGE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store the Debian package
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
