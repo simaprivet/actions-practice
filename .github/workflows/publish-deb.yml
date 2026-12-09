@@ -31,16 +31,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.21.x'
-          cache: false
-
       - name: Build static Linux binary
         run: |
           mkdir -p practice5/dist
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o practice5/dist/syspulse ./practice5/main.go
+          docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+            -e GOCACHE=/tmp/go-cache -e GOOS=linux -e GOARCH=amd64 -e CGO_ENABLED=0 \
+            --mount "type=bind,src=$PWD/practice5,dst=/workspace" -w /workspace \
+            golang:1.21.13-alpine go build -trimpath -o dist/syspulse ./main.go
           practice5/dist/syspulse --version
 
       - name: Package as .deb
