@@ -75,13 +75,14 @@ jobs:
           PACKAGE_PATH: ${{ steps.package.outputs.path }}
         run: |
           : "${NEXUS_HOST:?Configure NEXUS_HOST}" "${NEXUS_USER:?Configure NEXUS_USER}" "${NEXUS_PASSWORD:?Configure NEXUS_PASSWORD}"
+          export PACKAGE_NAME="$(basename "$PACKAGE_PATH")"
           docker run --rm -i --network "$NEXUS_NETWORK" \
-            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD \
+            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD -e PACKAGE_NAME \
             --entrypoint /bin/sh curlimages/curl:8.12.1 -ec '
               curl --fail-with-body --silent --show-error --max-time 120 \
                 --user "$NEXUS_USER:$NEXUS_PASSWORD" \
-                --header "Content-Type: multipart/form-data" --data-binary @- \
-                "http://$NEXUS_HOST/repository/syspulse/"
+                --form "apt.asset=@-;filename=$PACKAGE_NAME;type=application/vnd.debian.binary-package" \
+                "http://$NEXUS_HOST/service/rest/v1/components?repository=syspulse"
             ' < "$PACKAGE_PATH"
           echo 'Package published to hosted APT repository syspulse.'
 
