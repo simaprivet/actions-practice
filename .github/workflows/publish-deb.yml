@@ -78,10 +78,10 @@ jobs:
           docker run --rm -i --network "$NEXUS_NETWORK" \
             -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD \
             --entrypoint /bin/sh curlimages/curl:8.12.1 -ec '
-              curl --fail --silent --show-error --max-time 120 \
+              curl --fail-with-body --silent --show-error --max-time 120 \
                 --user "$NEXUS_USER:$NEXUS_PASSWORD" \
                 --header "Content-Type: multipart/form-data" --data-binary @- \
-                "http://$NEXUS_HOST/repository/syspulse/" > /dev/null
+                "http://$NEXUS_HOST/repository/syspulse/"
             ' < "$PACKAGE_PATH"
           echo 'Package published to hosted APT repository syspulse.'
 
@@ -116,7 +116,7 @@ jobs:
           printf 'SysPulse %s was installed and verified in a clean Ubuntu 22.04 container.\n' "$PACKAGE_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Store the Debian package
-        if: steps.package.outcome == 'success'
+        if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: syspulse-deb
