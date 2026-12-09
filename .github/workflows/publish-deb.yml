@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build static Linux binary
         run: |
@@ -62,6 +64,8 @@ jobs:
            Reads /proc and reports uptime, load average and memory information.
           CONTROL
           package="$dist/syspulse_${version}_amd64.deb"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct -- practice5/main.go)"
+          test -n "$SOURCE_DATE_EPOCH"
           dpkg-deb --build --root-owner-group "$package_root" "$package"
           dpkg-deb --info "$package"
           dpkg-deb --contents "$package"
@@ -76,9 +80,22 @@ jobs:
         run: |
           : "${NEXUS_HOST:?Configure NEXUS_HOST}" "${NEXUS_USER:?Configure NEXUS_USER}" "${NEXUS_PASSWORD:?Configure NEXUS_PASSWORD}"
           export PACKAGE_NAME="$(basename "$PACKAGE_PATH")"
+          export PACKAGE_SHA="$(sha256sum "$PACKAGE_PATH" | cut -d " " -f 1)"
           docker run --rm -i --network "$NEXUS_NETWORK" \
-            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD -e PACKAGE_NAME \
+            -e NEXUS_HOST -e NEXUS_USER -e NEXUS_PASSWORD -e PACKAGE_NAME -e PACKAGE_SHA \
             --entrypoint /bin/sh curlimages/curl:8.12.1 -ec '
+              existing=$(mktemp)
+              code=$(curl --silent --show-error --max-time 30 --user "$NEXUS_USER:$NEXUS_PASSWORD" \
+                --output "$existing" --write-out "%{http_code}" \
+                "http://$NEXUS_HOST/repository/syspulse/pool/s/syspulse/$PACKAGE_NAME")
+              if [ "$code" = 200 ] && [ "$(sha256sum "$existing" | cut -d " " -f 1)" = "$PACKAGE_SHA" ]; then
+                echo "Identical package is already published."
+                exit 0
+              fi
+              case "$code" in
+                200|404) ;;
+                *) echo "Package availability check returned HTTP $code" >&2; exit 1 ;;
+              esac
               curl --fail-with-body --silent --show-error --max-time 120 \
                 --user "$NEXUS_USER:$NEXUS_PASSWORD" \
                 --form "apt.asset=@-;filename=$PACKAGE_NAME;type=application/vnd.debian.binary-package" \
@@ -107,8 +124,16 @@ jobs:
             "$NEXUS_HOST" "$NEXUS_USER" "$NEXUS_PASSWORD" > /etc/apt/auth.conf.d/syspulse.conf
           unset NEXUS_USER NEXUS_PASSWORD
           source_args=(-o Dir::Etc::sourcelist=/etc/apt/syspulse.list -o Dir::Etc::sourceparts=-)
-          apt-get "${source_args[@]}" update
-          apt-get "${source_args[@]}" install --no-install-recommends -y "syspulse=$PACKAGE_VERSION"
+          for attempt in 1 2 3 4 5 6; do
+            if apt-get "${source_args[@]}" -o Acquire::http::No-Cache=true update &&
+               apt-get "${source_args[@]}" install --no-install-recommends -y "syspulse=$PACKAGE_VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then exit 1; fi
+            echo "Waiting for the signed APT index to match the published package..."
+            sleep 10
+            rm -f /var/lib/apt/lists/*_InRelease /var/lib/apt/lists/*_Packages*
+          done
           dpkg-query -W syspulse
           test "$(syspulse --version)" = "syspulse $PACKAGE_VERSION"
           syspulse --version
